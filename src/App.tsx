@@ -34,6 +34,7 @@ export default function App() {
   const [isMuted, setIsMuted] = useState(false);
   const [autoplayMutedNotice, setAutoplayMutedNotice] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [p2pVideoReady, setP2pVideoReady] = useState(false);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -46,7 +47,8 @@ export default function App() {
     transportMode,
     relayNeededByViewer,
     hasRelayFrame,
-    relayCanvasRef,
+    setRelayCanvasRef,
+    markP2PVideoPlaying,
     roomId,
     remoteQualityLabel,
     viewerCount,
@@ -97,6 +99,7 @@ export default function App() {
     if (!remoteStream) {
       video.srcObject = null;
       setAutoplayMutedNotice(false);
+      setP2pVideoReady(false);
       return;
     }
 
@@ -516,16 +519,34 @@ export default function App() {
                   autoPlay
                   playsInline
                   muted={isMuted}
+                  onLoadedData={(e) => {
+                    if (e.currentTarget.videoWidth > 0) {
+                      setP2pVideoReady(true);
+                      markP2PVideoPlaying();
+                    }
+                  }}
+                  onResize={(e) => {
+                    if (e.currentTarget.videoWidth > 0) {
+                      setP2pVideoReady(true);
+                      markP2PVideoPlaying();
+                    }
+                  }}
+                  onPlaying={(e) => {
+                    if (e.currentTarget.videoWidth > 0) {
+                      setP2pVideoReady(true);
+                      markP2PVideoPlaying();
+                    }
+                  }}
                   className="w-full h-full object-contain bg-black"
                 />
               ) : (
                 <canvas
-                  ref={relayCanvasRef}
+                  ref={setRelayCanvasRef}
                   className="w-full h-full object-contain bg-black"
                 />
               )}
 
-              {((transportMode === 'p2p' && !remoteStream) ||
+              {((transportMode === 'p2p' && !p2pVideoReady) ||
                 (transportMode === 'relay' && !hasRelayFrame)) && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center bg-[#07090D]">
                   <Tv className="w-10 h-10 text-blue-400" />
@@ -536,7 +557,7 @@ export default function App() {
                   </div>
                   <div className="text-xs text-slate-400 max-w-sm">
                     {transportMode === 'relay'
-                      ? 'Mode relais sécurisé activé pour contourner les restrictions réseau.'
+                      ? 'Mode relais sécurisé activé. En attente de la première image de l’appareil source…'
                       : 'Négociation directe avec bascule automatique sur relais serveur si le réseau bloque le P2P.'}
                   </div>
                   {transportMode === 'p2p' && (
@@ -552,7 +573,7 @@ export default function App() {
               )}
 
               {/* Unmute helper if browser blocked autoplay with sound */}
-              {transportMode === 'p2p' && remoteStream && autoplayMutedNotice && hasRemoteAudio && (
+              {transportMode === 'p2p' && p2pVideoReady && autoplayMutedNotice && hasRemoteAudio && (
                 <button
                   type="button"
                   onClick={toggleMute}
@@ -564,7 +585,7 @@ export default function App() {
               )}
 
               {/* Video Overlay Controls */}
-              {((transportMode === 'p2p' && remoteStream) ||
+              {((transportMode === 'p2p' && p2pVideoReady) ||
                 (transportMode === 'relay' && hasRelayFrame)) && (
                 <div className="absolute bottom-3 right-3 flex items-center gap-2">
                   {transportMode === 'p2p' && hasRemoteAudio && (
