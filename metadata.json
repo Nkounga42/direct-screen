@@ -1,0 +1,6 @@
+{
+  "name": "ÉcranDirect",
+  "description": "Diffusion et lecture d'écran en temps réel à faible latence entre appareils avec configuration de qualité vidéo.",
+  "requestFramePermissions": ["display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
