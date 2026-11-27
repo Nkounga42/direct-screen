@@ -16,6 +16,7 @@ interface Room {
   qualityLabel: string;
   createdAt: number;
   viewers: Map<string, WebSocket>;
+  relayViewers: Set<string>;
 }
 
 interface ClientMeta {
@@ -29,6 +30,7 @@ const rooms = new Map<string, Room>();
 const clientMeta = new Map<WebSocket, ClientMeta>();
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const MAX_RELAY_BUFFER_BYTES = 512 * 1024; // 512 KB backpressure cap for low latency
 
 function generateRoomCode(): string {
   let code = '';
@@ -70,6 +72,15 @@ function broadcastRoomsList(): void {
   }
 }
 
+function notifyRelayState(room: Room): void {
+  safeSend(room.broadcaster, {
+    type: 'relay-state',
+    roomId: room.roomId,
+    active: room.relayViewers.size > 0,
+    relayViewerCount: room.relayViewers.size,
+  });
+}
+
 function cleanupClient(ws: WebSocket): void {
   const meta = clientMeta.get(ws);
   if (!meta) return;
@@ -92,6 +103,10 @@ function cleanupClient(ws: WebSocket): void {
     const room = rooms.get(meta.roomId);
     if (room) {
       room.viewers.delete(meta.clientId);
+      const hadRelay = room.relayViewers.delete(meta.clientId);
+      if (hadRelay) {
+        notifyRelayState(room);
+      }
       safeSend(room.broadcaster, {
         type: 'viewer-left',
         viewerId: meta.clientId,
@@ -113,7 +128,7 @@ async function startServer() {
     res.json({ ok: true, activeRooms: rooms.size });
   });
 
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 4 * 1024 * 1024 });
 
   wss.on('connection', (ws: WebSocket) => {
     const clientId = generateClientId();
@@ -135,16 +150,36 @@ async function startServer() {
       if (meta) meta.isAlive = true;
     });
 
-    ws.on('message', (rawData) => {
+    ws.on('message', (rawData, isBinary) => {
+      const meta = clientMeta.get(ws);
+      if (!meta) return;
+
+      // Fast-path binary video frame relay from broadcaster to relay viewers
+      if (isBinary) {
+        if (meta.role !== 'broadcaster' || !meta.roomId) return;
+        const room = rooms.get(meta.roomId);
+        if (!room || room.broadcaster !== ws) return;
+
+        for (const viewerId of room.relayViewers) {
+          const viewerWs = room.viewers.get(viewerId);
+          if (!viewerWs || viewerWs.readyState !== WebSocket.OPEN) continue;
+          // Drop frame for slow clients rather than building up latency
+          if (viewerWs.bufferedAmount > MAX_RELAY_BUFFER_BYTES) continue;
+          try {
+            viewerWs.send(rawData, { binary: true });
+          } catch {
+            // Ignore transient write failures
+          }
+        }
+        return;
+      }
+
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(rawData.toString()) as Record<string, unknown>;
       } catch {
         return;
       }
-
-      const meta = clientMeta.get(ws);
-      if (!meta) return;
 
       const type = String(msg.type || '');
 
@@ -164,6 +199,7 @@ async function startServer() {
           qualityLabel,
           createdAt: Date.now(),
           viewers: new Map(),
+          relayViewers: new Set(),
         });
 
         meta.role = 'broadcaster';
@@ -223,6 +259,19 @@ async function startServer() {
         });
 
         broadcastRoomsList();
+        return;
+      }
+
+      if (type === 'request-relay') {
+        if (meta.role !== 'viewer' || !meta.roomId) return;
+        const room = rooms.get(meta.roomId);
+        if (!room) return;
+        room.relayViewers.add(meta.clientId);
+        notifyRelayState(room);
+        safeSend(ws, {
+          type: 'relay-started',
+          roomId: room.roomId,
+        });
         return;
       }
 

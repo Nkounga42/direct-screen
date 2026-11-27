@@ -43,6 +43,10 @@ export default function App() {
   const {
     wsConnected,
     mode,
+    transportMode,
+    relayNeededByViewer,
+    hasRelayFrame,
+    relayCanvasRef,
     roomId,
     remoteQualityLabel,
     viewerCount,
@@ -55,6 +59,7 @@ export default function App() {
     clearError,
     startBroadcast,
     joinBroadcast,
+    switchToRelay,
     stopAll,
     refreshRooms,
   } = useScreenStream(qualityConfig);
@@ -505,28 +510,49 @@ export default function App() {
           {/* Mode: Watching Remote Stream */}
           {mode === 'watching' && (
             <>
-              <video
-                ref={remoteVideoRef}
-                autoPlay
-                playsInline
-                muted={isMuted}
-                className="w-full h-full object-contain bg-black"
-              />
+              {transportMode === 'p2p' ? (
+                <video
+                  ref={remoteVideoRef}
+                  autoPlay
+                  playsInline
+                  muted={isMuted}
+                  className="w-full h-full object-contain bg-black"
+                />
+              ) : (
+                <canvas
+                  ref={relayCanvasRef}
+                  className="w-full h-full object-contain bg-black"
+                />
+              )}
 
-              {!remoteStream && (
+              {((transportMode === 'p2p' && !remoteStream) ||
+                (transportMode === 'relay' && !hasRelayFrame)) && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center bg-[#07090D]">
                   <Tv className="w-10 h-10 text-blue-400" />
                   <div className="text-sm font-medium text-white">
-                    Connexion au flux {roomId} en cours…
+                    {transportMode === 'relay'
+                      ? `Réception du flux ${roomId} via le relais serveur…`
+                      : `Connexion au flux ${roomId} en cours…`}
                   </div>
                   <div className="text-xs text-slate-400 max-w-sm">
-                    Négociation WebRTC directe à faible latence avec l&apos;appareil source.
+                    {transportMode === 'relay'
+                      ? 'Mode relais sécurisé activé pour contourner les restrictions réseau.'
+                      : 'Négociation directe avec bascule automatique sur relais serveur si le réseau bloque le P2P.'}
                   </div>
+                  {transportMode === 'p2p' && (
+                    <button
+                      type="button"
+                      onClick={switchToRelay}
+                      className="mt-1 px-3.5 py-1.5 rounded-lg bg-[#131822] hover:bg-[#1A2130] border border-white/12 text-xs font-medium text-slate-200 transition-colors cursor-pointer"
+                    >
+                      Passer immédiatement en relais serveur
+                    </button>
+                  )}
                 </div>
               )}
 
               {/* Unmute helper if browser blocked autoplay with sound */}
-              {remoteStream && autoplayMutedNotice && hasRemoteAudio && (
+              {transportMode === 'p2p' && remoteStream && autoplayMutedNotice && hasRemoteAudio && (
                 <button
                   type="button"
                   onClick={toggleMute}
@@ -538,9 +564,10 @@ export default function App() {
               )}
 
               {/* Video Overlay Controls */}
-              {remoteStream && (
+              {((transportMode === 'p2p' && remoteStream) ||
+                (transportMode === 'relay' && hasRelayFrame)) && (
                 <div className="absolute bottom-3 right-3 flex items-center gap-2">
-                  {hasRemoteAudio && (
+                  {transportMode === 'p2p' && hasRemoteAudio && (
                     <button
                       type="button"
                       onClick={toggleMute}
@@ -640,14 +667,21 @@ export default function App() {
               )}
             </div>
 
-            <div>
+            <div className="flex items-center gap-2">
               {mode === 'watching' && roomId && (
                 <span>
-                  Salle <span className="font-mono text-slate-200">{roomId}</span>
+                  {transportMode === 'relay' ? 'Relais serveur' : 'WebRTC direct'}{' '}
+                  <span aria-hidden="true">·</span> Salle{' '}
+                  <span className="font-mono text-slate-200">{roomId}</span>
                 </span>
               )}
               {mode === 'broadcasting' && (
-                <span>Qualité ajustable en direct via le bouton « Qualité »</span>
+                <span>
+                  {relayNeededByViewer
+                    ? 'Relais serveur actif · '
+                    : ''}
+                  Qualité ajustable en direct via le bouton « Qualité »
+                </span>
               )}
             </div>
           </div>

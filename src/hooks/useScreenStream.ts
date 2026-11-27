@@ -6,6 +6,7 @@ import {
   StreamMode,
   StreamQualityConfig,
   StreamTelemetry,
+  TransportMode,
   formatQualityLabel,
 } from '../types/stream';
 
@@ -14,9 +15,15 @@ const ICE_SERVERS: RTCConfiguration = {
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
   iceCandidatePoolSize: 4,
+  bundlePolicy: 'max-bundle',
+  rtcpMuxPolicy: 'require',
 };
+
+const P2P_FALLBACK_TIMEOUT_MS = 4500;
+const MAX_WS_BUFFER_BYTES = 512 * 1024;
 
 interface PeerEntry {
   pc: RTCPeerConnection;
@@ -25,9 +32,33 @@ interface PeerEntry {
   lastTimestamp: number;
 }
 
+let cachedRelayMime: 'image/webp' | 'image/jpeg' | null = null;
+function getRelayMimeType(): 'image/webp' | 'image/jpeg' {
+  if (cachedRelayMime) return cachedRelayMime;
+  try {
+    const testCanvas = document.createElement('canvas');
+    testCanvas.width = 2;
+    testCanvas.height = 2;
+    const isWebp = testCanvas.toDataURL('image/webp').startsWith('data:image/webp');
+    cachedRelayMime = isWebp ? 'image/webp' : 'image/jpeg';
+  } catch {
+    cachedRelayMime = 'image/jpeg';
+  }
+  return cachedRelayMime;
+}
+
+function getRelayCompressionQuality(maxBitrateMbps: number): number {
+  // Map 1..15 Mbps to 0.42..0.88 compression quality
+  const normalized = Math.min(1, Math.max(0, (maxBitrateMbps - 1) / 14));
+  return Number((0.42 + normalized * 0.46).toFixed(2));
+}
+
 export function useScreenStream(qualityConfig: StreamQualityConfig) {
   const [wsConnected, setWsConnected] = useState(false);
   const [mode, setMode] = useState<StreamMode>('idle');
+  const [transportMode, setTransportMode] = useState<TransportMode>('p2p');
+  const [relayNeededByViewer, setRelayNeededByViewer] = useState(false);
+  const [hasRelayFrame, setHasRelayFrame] = useState(false);
   const [roomId, setRoomId] = useState<string | null>(null);
   const [remoteQualityLabel, setRemoteQualityLabel] = useState<string | null>(null);
   const [viewerCount, setViewerCount] = useState(0);
@@ -40,10 +71,19 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
+  const p2pFallbackTimerRef = useRef<number | null>(null);
   const modeRef = useRef<StreamMode>('idle');
+  const transportModeRef = useRef<TransportMode>('p2p');
+  const peerStatusRef = useRef<PeerStatus>('disconnected');
   const roomIdRef = useRef<string | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const qualityRef = useRef<StreamQualityConfig>(qualityConfig);
+
+  // Canvas ref for zero-lag relay playback
+  const relayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const latestRelayBufferRef = useRef<ArrayBuffer | null>(null);
+  const decodingRelayRef = useRef(false);
+  const relayStatsRef = useRef({ frames: 0, bytes: 0, width: 0, height: 0, lastReset: Date.now() });
 
   // Broadcaster maintains one PeerConnection per viewerId
   const broadcasterPeersRef = useRef<Map<string, PeerEntry>>(new Map());
@@ -54,6 +94,14 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
   useEffect(() => {
     modeRef.current = mode;
   }, [mode]);
+
+  useEffect(() => {
+    transportModeRef.current = transportMode;
+  }, [transportMode]);
+
+  useEffect(() => {
+    peerStatusRef.current = peerStatus;
+  }, [peerStatus]);
 
   useEffect(() => {
     roomIdRef.current = roomId;
@@ -68,6 +116,13 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     ws.send(JSON.stringify(payload));
     return true;
+  }, []);
+
+  const clearFallbackTimer = useCallback(() => {
+    if (p2pFallbackTimerRef.current) {
+      clearTimeout(p2pFallbackTimerRef.current);
+      p2pFallbackTimerRef.current = null;
+    }
   }, []);
 
   const applySenderParameters = useCallback(async (pc: RTCPeerConnection, cfg: StreamQualityConfig) => {
@@ -94,6 +149,7 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
     for (const [, entry] of broadcasterPeersRef.current) {
       entry.pc.onicecandidate = null;
       entry.pc.onconnectionstatechange = null;
+      entry.pc.oniceconnectionstatechange = null;
       entry.pc.close();
     }
     broadcasterPeersRef.current.clear();
@@ -102,14 +158,39 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
       viewerPeerRef.current.pc.onicecandidate = null;
       viewerPeerRef.current.pc.ontrack = null;
       viewerPeerRef.current.pc.onconnectionstatechange = null;
+      viewerPeerRef.current.pc.oniceconnectionstatechange = null;
       viewerPeerRef.current.pc.close();
       viewerPeerRef.current = null;
     }
     viewerIdRef.current = null;
   }, []);
 
+  const activateRelayFallback = useCallback(() => {
+    clearFallbackTimer();
+    if (modeRef.current !== 'watching' || !roomIdRef.current) return;
+    if (transportModeRef.current === 'relay') return;
+
+    // Close failing WebRTC peer and switch cleanly to WebSocket server relay
+    if (viewerPeerRef.current) {
+      viewerPeerRef.current.pc.onicecandidate = null;
+      viewerPeerRef.current.pc.ontrack = null;
+      viewerPeerRef.current.pc.onconnectionstatechange = null;
+      viewerPeerRef.current.pc.oniceconnectionstatechange = null;
+      viewerPeerRef.current.pc.close();
+      viewerPeerRef.current = null;
+    }
+
+    setRemoteStream(null);
+    setTransportMode('relay');
+    transportModeRef.current = 'relay';
+    setErrorMessage(null);
+    setPeerStatus('connecting');
+    sendSignal({ type: 'request-relay', roomId: roomIdRef.current });
+  }, [clearFallbackTimer, sendSignal]);
+
   const stopAll = useCallback(
     (notifyServer = true) => {
+      clearFallbackTimer();
       if (notifyServer && roomIdRef.current) {
         sendSignal({ type: 'leave-room', roomId: roomIdRef.current });
       }
@@ -123,6 +204,11 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
         localStreamRef.current = null;
       }
 
+      latestRelayBufferRef.current = null;
+      decodingRelayRef.current = false;
+      setRelayNeededByViewer(false);
+      setHasRelayFrame(false);
+      setTransportMode('p2p');
       setLocalStream(null);
       setRemoteStream(null);
       setRoomId(null);
@@ -132,15 +218,88 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
       setTelemetry(null);
       setMode('idle');
     },
-    [closeAllPeers, sendSignal]
+    [clearFallbackTimer, closeAllPeers, sendSignal]
   );
+
+  const drawRelayBuffer = useCallback(async () => {
+    if (decodingRelayRef.current) return;
+    const buffer = latestRelayBufferRef.current;
+    if (!buffer) return;
+
+    latestRelayBufferRef.current = null;
+    decodingRelayRef.current = true;
+
+    try {
+      const blob = new Blob([buffer]);
+      if (typeof createImageBitmap === 'function') {
+        const bitmap = await createImageBitmap(blob);
+        const canvas = relayCanvasRef.current;
+        if (canvas) {
+          if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+            canvas.width = bitmap.width;
+            canvas.height = bitmap.height;
+          }
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(bitmap, 0, 0);
+          }
+        }
+        relayStatsRef.current.frames += 1;
+        relayStatsRef.current.bytes += buffer.byteLength;
+        relayStatsRef.current.width = bitmap.width;
+        relayStatsRef.current.height = bitmap.height;
+        bitmap.close();
+      } else {
+        const url = URL.createObjectURL(blob);
+        await new Promise<void>((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            const canvas = relayCanvasRef.current;
+            if (canvas) {
+              if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+                canvas.width = img.naturalWidth;
+                canvas.height = img.naturalHeight;
+              }
+              const ctx = canvas.getContext('2d');
+              if (ctx) {
+                ctx.drawImage(img, 0, 0);
+              }
+            }
+            relayStatsRef.current.frames += 1;
+            relayStatsRef.current.bytes += buffer.byteLength;
+            relayStatsRef.current.width = img.naturalWidth;
+            relayStatsRef.current.height = img.naturalHeight;
+            URL.revokeObjectURL(url);
+            resolve();
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(url);
+            resolve();
+          };
+          img.src = url;
+        });
+      }
+
+      setHasRelayFrame(true);
+      if (peerStatusRef.current !== 'connected') {
+        setPeerStatus('connected');
+      }
+    } catch {
+      // Ignore malformed/partial frame
+    } finally {
+      decodingRelayRef.current = false;
+      // If a newer frame arrived while decoding, render it immediately
+      if (latestRelayBufferRef.current) {
+        void drawRelayBuffer();
+      }
+    }
+  }, []);
 
   const createBroadcasterOfferForViewer = useCallback(
     async (targetViewerId: string, activeRoomId: string) => {
       const stream = localStreamRef.current;
       if (!stream) return;
 
-      // Clean up any stale entry for the same viewerId
       const existing = broadcasterPeersRef.current.get(targetViewerId);
       if (existing) {
         existing.pc.close();
@@ -171,7 +330,7 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
         }
       };
 
-      pc.onconnectionstatechange = () => {
+      const updateBroadcasterStatus = () => {
         const states = Array.from(broadcasterPeersRef.current.values()).map((p) => p.pc.connectionState);
         if (states.includes('connected')) {
           setPeerStatus('connected');
@@ -181,6 +340,9 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
           setPeerStatus('waiting');
         }
       };
+
+      pc.onconnectionstatechange = updateBroadcasterStatus;
+      pc.oniceconnectionstatechange = updateBroadcasterStatus;
 
       await applySenderParameters(pc, qualityRef.current);
 
@@ -199,6 +361,9 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
 
   const handleViewerOffer = useCallback(
     async (activeRoomId: string, viewerId: string, sdp: RTCSessionDescriptionInit) => {
+      // If already switched to relay mode, ignore late WebRTC offers
+      if (transportModeRef.current === 'relay') return;
+
       if (viewerPeerRef.current) {
         viewerPeerRef.current.pc.close();
       }
@@ -216,7 +381,6 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
       const inboundStream = new MediaStream();
 
       pc.ontrack = (event) => {
-        // Minimize playout jitter buffer for ultra-low latency
         const receiver = event.receiver as RTCRtpReceiver & {
           playoutDelayHint?: number;
           jitterBufferTarget?: number;
@@ -251,19 +415,24 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
         }
       };
 
-      pc.onconnectionstatechange = () => {
-        const state = pc.connectionState;
-        if (state === 'connected') {
+      const checkState = () => {
+        const connState = pc.connectionState;
+        const iceState = pc.iceConnectionState;
+
+        if (connState === 'connected' || iceState === 'connected' || iceState === 'completed') {
+          clearFallbackTimer();
           setPeerStatus('connected');
-        } else if (state === 'connecting' || state === 'new') {
-          setPeerStatus('connecting');
-        } else if (state === 'failed') {
-          setPeerStatus('disconnected');
-          setErrorMessage('La connexion directe entre les appareils a échoué (pare-feu ou réseau restrictif).');
-        } else if (state === 'disconnected') {
+          setErrorMessage(null);
+        } else if (connState === 'failed' || iceState === 'failed') {
+          // Seamless automatic switch to low-latency WebSocket relay!
+          activateRelayFallback();
+        } else if (connState === 'connecting' || connState === 'new') {
           setPeerStatus('connecting');
         }
       };
+
+      pc.onconnectionstatechange = checkState;
+      pc.oniceconnectionstatechange = checkState;
 
       await pc.setRemoteDescription(new RTCSessionDescription(sdp));
 
@@ -282,10 +451,10 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
         sdp: pc.localDescription,
       });
     },
-    [sendSignal]
+    [activateRelayFallback, clearFallbackTimer, sendSignal]
   );
 
-  // WebSocket signaling lifecycle
+  // WebSocket signaling + binary relay lifecycle
   useEffect(() => {
     let unmounted = false;
 
@@ -294,6 +463,7 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const wsUrl = `${protocol}//${window.location.host}/ws`;
       const ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -313,6 +483,15 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
       };
 
       ws.onmessage = async (event) => {
+        // Binary video frame received over WebSocket relay
+        if (event.data instanceof ArrayBuffer) {
+          if (modeRef.current === 'watching' && transportModeRef.current === 'relay') {
+            latestRelayBufferRef.current = event.data;
+            void drawRelayBuffer();
+          }
+          return;
+        }
+
         let msg: Record<string, unknown>;
         try {
           msg = JSON.parse(String(event.data)) as Record<string, unknown>;
@@ -333,7 +512,22 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
           const newRoomId = String(msg.roomId || '');
           setRoomId(newRoomId);
           setMode('broadcasting');
+          setTransportMode('p2p');
           setPeerStatus('waiting');
+          return;
+        }
+
+        if (type === 'relay-state') {
+          const active = Boolean(msg.active);
+          setRelayNeededByViewer(active);
+          if (active) {
+            setPeerStatus('connected');
+          }
+          return;
+        }
+
+        if (type === 'relay-started') {
+          setTransportMode('relay');
           return;
         }
 
@@ -358,6 +552,7 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
           }
           if (count === 0) {
             setPeerStatus('waiting');
+            setRelayNeededByViewer(false);
             setTelemetry(null);
           }
           return;
@@ -370,8 +565,19 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
           setRoomId(joinedRoomId);
           setRemoteQualityLabel(typeof msg.qualityLabel === 'string' ? msg.qualityLabel : null);
           setMode('watching');
+          setTransportMode('p2p');
+          transportModeRef.current = 'p2p';
+          setHasRelayFrame(false);
           setPeerStatus('connecting');
           setErrorMessage(null);
+
+          // Automatically fall back to WebSocket server relay if direct WebRTC P2P is blocked by NAT/firewall
+          clearFallbackTimer();
+          p2pFallbackTimerRef.current = window.setTimeout(() => {
+            if (modeRef.current === 'watching' && peerStatusRef.current !== 'connected') {
+              activateRelayFallback();
+            }
+          }, P2P_FALLBACK_TIMEOUT_MS);
           return;
         }
 
@@ -441,6 +647,7 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
         }
 
         if (type === 'error') {
+          clearFallbackTimer();
           setErrorMessage(typeof msg.message === 'string' ? msg.message : 'Erreur de signalisation.');
           setPeerStatus('disconnected');
         }
@@ -460,7 +667,102 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
         wsRef.current.close();
       }
     };
-  }, [createBroadcasterOfferForViewer, handleViewerOffer, stopAll]);
+  }, [
+    activateRelayFallback,
+    clearFallbackTimer,
+    createBroadcasterOfferForViewer,
+    drawRelayBuffer,
+    handleViewerOffer,
+    stopAll,
+  ]);
+
+  // Broadcaster Relay Encoder Loop (runs only when at least 1 viewer falls back to WebSocket relay)
+  useEffect(() => {
+    if (mode !== 'broadcasting' || !relayNeededByViewer || !localStream) {
+      return;
+    }
+
+    let cancelled = false;
+    let isEncoding = false;
+
+    const hiddenVideo = document.createElement('video');
+    hiddenVideo.muted = true;
+    hiddenVideo.playsInline = true;
+    hiddenVideo.srcObject = localStream;
+    void hiddenVideo.play().catch(() => {});
+
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { alpha: false });
+    const mimeType = getRelayMimeType();
+
+    let timerId: number | null = null;
+
+    const tick = () => {
+      if (cancelled) return;
+      const cfg = qualityRef.current;
+      const intervalMs = Math.max(16, Math.round(1000 / cfg.frameRate));
+
+      const ws = wsRef.current;
+      const ready =
+        !isEncoding &&
+        ws &&
+        ws.readyState === WebSocket.OPEN &&
+        ws.bufferedAmount < MAX_WS_BUFFER_BYTES &&
+        hiddenVideo.readyState >= 2 &&
+        hiddenVideo.videoWidth > 0 &&
+        ctx;
+
+      if (ready) {
+        const targetMax = RESOLUTION_DIMENSIONS[cfg.resolution];
+        const srcW = hiddenVideo.videoWidth;
+        const srcH = hiddenVideo.videoHeight;
+        const scale = Math.min(1, targetMax.width / srcW, targetMax.height / srcH);
+        const dstW = Math.max(2, Math.round((srcW * scale) / 2) * 2);
+        const dstH = Math.max(2, Math.round((srcH * scale) / 2) * 2);
+
+        if (canvas.width !== dstW || canvas.height !== dstH) {
+          canvas.width = dstW;
+          canvas.height = dstH;
+        }
+
+        ctx.drawImage(hiddenVideo, 0, 0, dstW, dstH);
+        isEncoding = true;
+        const quality = getRelayCompressionQuality(cfg.maxBitrateMbps);
+
+        canvas.toBlob(
+          async (blob) => {
+            try {
+              if (!cancelled && blob && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < MAX_WS_BUFFER_BYTES) {
+                const buf = await blob.arrayBuffer();
+                if (!cancelled && ws.readyState === WebSocket.OPEN) {
+                  ws.send(buf);
+                  relayStatsRef.current.frames += 1;
+                  relayStatsRef.current.bytes += buf.byteLength;
+                  relayStatsRef.current.width = dstW;
+                  relayStatsRef.current.height = dstH;
+                }
+              }
+            } finally {
+              isEncoding = false;
+            }
+          },
+          mimeType,
+          quality
+        );
+      }
+
+      timerId = window.setTimeout(tick, intervalMs);
+    };
+
+    timerId = window.setTimeout(tick, 30);
+
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+      hiddenVideo.pause();
+      hiddenVideo.srcObject = null;
+    };
+  }, [mode, relayNeededByViewer, localStream]);
 
   // Apply quality changes dynamically during an active broadcast
   useEffect(() => {
@@ -496,18 +798,39 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
     }
   }, [qualityConfig, mode, applySenderParameters, sendSignal]);
 
-  // Real-time WebRTC telemetry via getStats()
+  // Real-time telemetry (WebRTC getStats or WebSocket relay frame counters)
   useEffect(() => {
     if (mode === 'idle') {
       setTelemetry(null);
       return;
     }
 
+    relayStatsRef.current = { frames: 0, bytes: 0, width: 0, height: 0, lastReset: Date.now() };
+
     const statsInterval = window.setInterval(async () => {
       if (modeRef.current === 'broadcasting') {
-        const firstPeer = Array.from(broadcasterPeersRef.current.values())[0];
+        if (relayNeededByViewer && relayStatsRef.current.width > 0) {
+          const now = Date.now();
+          const dt = Math.max(0.2, (now - relayStatsRef.current.lastReset) / 1000);
+          const fps = Math.round(relayStatsRef.current.frames / dt);
+          const bitrateMbps = Number(((relayStatsRef.current.bytes * 8) / dt / 1_000_000).toFixed(2));
+          setTelemetry({
+            width: relayStatsRef.current.width,
+            height: relayStatsRef.current.height,
+            fps,
+            bitrateMbps,
+            rttMs: null,
+          });
+          relayStatsRef.current.frames = 0;
+          relayStatsRef.current.bytes = 0;
+          relayStatsRef.current.lastReset = now;
+          return;
+        }
+
+        const firstPeer = Array.from(broadcasterPeersRef.current.values()).find(
+          (p) => p.pc.connectionState === 'connected'
+        );
         if (!firstPeer) {
-          // Report local track resolution/fps while waiting for viewer
           const track = localStreamRef.current?.getVideoTracks()[0];
           const settings = track?.getSettings();
           if (settings?.width && settings?.height) {
@@ -561,7 +884,28 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
         } catch {
           // Ignore stats polling failure
         }
-      } else if (modeRef.current === 'watching' && viewerPeerRef.current) {
+      } else if (modeRef.current === 'watching') {
+        if (transportModeRef.current === 'relay') {
+          const now = Date.now();
+          const dt = Math.max(0.2, (now - relayStatsRef.current.lastReset) / 1000);
+          if (relayStatsRef.current.width > 0) {
+            const fps = Math.round(relayStatsRef.current.frames / dt);
+            const bitrateMbps = Number(((relayStatsRef.current.bytes * 8) / dt / 1_000_000).toFixed(2));
+            setTelemetry({
+              width: relayStatsRef.current.width,
+              height: relayStatsRef.current.height,
+              fps,
+              bitrateMbps,
+              rttMs: null,
+            });
+          }
+          relayStatsRef.current.frames = 0;
+          relayStatsRef.current.bytes = 0;
+          relayStatsRef.current.lastReset = now;
+          return;
+        }
+
+        if (!viewerPeerRef.current) return;
         const entry = viewerPeerRef.current;
         try {
           const stats = await entry.pc.getStats();
@@ -606,7 +950,7 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
     }, 1000);
 
     return () => clearInterval(statsInterval);
-  }, [mode]);
+  }, [mode, relayNeededByViewer]);
 
   const startBroadcast = useCallback(async () => {
     setErrorMessage(null);
@@ -697,6 +1041,10 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
   return {
     wsConnected,
     mode,
+    transportMode,
+    relayNeededByViewer,
+    hasRelayFrame,
+    relayCanvasRef,
     roomId,
     remoteQualityLabel,
     viewerCount,
@@ -709,6 +1057,7 @@ export function useScreenStream(qualityConfig: StreamQualityConfig) {
     clearError: () => setErrorMessage(null),
     startBroadcast,
     joinBroadcast,
+    switchToRelay: activateRelayFallback,
     stopAll: () => stopAll(true),
     refreshRooms,
   };

@@ -106,3 +106,5 @@ export interface StreamTelemetry {
 export type StreamMode = 'idle' | 'broadcasting' | 'watching';
 
 export type PeerStatus = 'disconnected' | 'waiting' | 'connecting' | 'connected';
+
+export type TransportMode = 'p2p' | 'relay';
